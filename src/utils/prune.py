@@ -67,7 +67,6 @@ class StatPrune:
                 return False
             if is_zero(d.get('E', 0.0)):
                 return False
-
         return True
     
     def keep_whitelist(self, model_info, Theta, syms, exps, roles):

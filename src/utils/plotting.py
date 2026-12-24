@@ -3,6 +3,7 @@ import os
 import matplotlib.pyplot as plt
 import matplotlib.tri as ast
 from matplotlib.colors import LogNorm, PowerNorm
+from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
 from matplotlib.ticker import MultipleLocator
 
@@ -1235,20 +1236,63 @@ class Plotting():
         plt.close(fig)
         return fig, ax, logv
 
+    @staticmethod
+    def _cell_edges(centers):
+        middle = (centers[:-1] + centers[1:]) / 2
+        return np.r_[2 * centers[0] - middle[0], middle, 2 * centers[-1] - middle[-1]]
+
     def knn(
         self, pp, ff, Perf, pf_ranges, p_all, f_all, window="window",
-        vmin=None, vmax=None, train_mask=None, test_mask=None, val_mask=None, show=False
+        vmin=None, vmax=None, train_mask=None, test_mask=None, val_mask=None, show=False,
+        heldout_grid=None, save_name="performance", heldout_centers=None,
     ):
         p_all = np.asarray(p_all, float)
         f_all = np.asarray(f_all, float)
         pp = np.asarray(pp, float)
         ff = np.asarray(ff, float)
         Perf_arr = np.asarray(Perf, float)
+        if heldout_centers is not None and heldout_grid is None:
+            raise ValueError("Provide the held-out grid when supplying measured centers.")
+        if heldout_grid is not None:
+            test_p, test_f, test_errors = (np.asarray(values, float) for values in heldout_grid)
+            if (
+                test_p.ndim != 1 or test_f.ndim != 1 or len(test_p) < 2 or len(test_f) < 2
+                or test_errors.shape != (len(test_f) - 1, len(test_p) - 1)
+                or not np.all(np.diff(test_p) > 0) or not np.all(np.diff(test_f) > 0)
+                or not np.isfinite(test_errors).all() or np.any((test_errors < 0) | (test_errors > 1))
+            ):
+                raise ValueError("Expected increasing test cell edges and a rectangular grid of bounded errors.")
+            if heldout_centers is not None:
+                centers_p, centers_f = (np.asarray(values, float) for values in heldout_centers)
+                for centers, edges in ((centers_p, test_p), (centers_f, test_f)):
+                    if centers.shape != edges[:-1].shape or not np.all((centers > edges[:-1]) & (centers < edges[1:])):
+                        raise ValueError("Each measured test center must lie inside its corresponding test cell.")
 
         pp_plot = pp * p.mean_pressure
         ff_plot = ff * p.mean_frequency
         p_all_plot = p_all * p.mean_pressure
         f_all_plot = f_all * p.mean_frequency
+
+        grid_p, grid_f = pp_plot, ff_plot
+        shading = "auto"
+        if heldout_grid is not None:
+            dev_p = self._cell_edges(pp_plot[0])
+            dev_f = self._cell_edges(ff_plot[:, 0])
+            dev_p[0], dev_p[-1] = min(dev_p[0], test_p[0]), max(dev_p[-1], test_p[-1])
+            dev_f[0], dev_f[-1] = min(dev_f[0], test_f[0]), max(dev_f[-1], test_f[-1])
+            grid_p = np.union1d(dev_p, test_p[[0, -1]])
+            grid_f = np.union1d(dev_f, test_f[[0, -1]])
+            dev_columns = np.searchsorted(dev_p, grid_p[:-1], side="right") - 1
+            dev_rows = np.searchsorted(dev_f, grid_f[:-1], side="right") - 1
+            in_test_p = (grid_p[:-1] >= test_p[0]) & (grid_p[1:] <= test_p[-1])
+            in_test_f = (grid_f[:-1] >= test_f[0]) & (grid_f[1:] <= test_f[-1])
+            outside_rows, outside_columns = np.nonzero(~(in_test_f[:, None] & in_test_p[None, :]))
+            outside_performance = np.full((len(dev_rows), len(dev_columns)), np.nan)
+            outside_performance[outside_rows, outside_columns] = Perf_arr[
+                dev_rows[outside_rows], dev_columns[outside_columns]
+            ]
+            Perf_arr = outside_performance
+            shading = "flat"
 
         finite = np.isfinite(Perf_arr)
         if vmin is None:
@@ -1260,13 +1304,34 @@ class Plotting():
 
         fig, ax = plt.subplots(figsize=(5, 4))
         im = ax.pcolormesh(
-            pp_plot, ff_plot, Perf_arr,
-            shading="auto",
+            grid_p, grid_f, Perf_arr,
+            shading=shading,
             cmap="viridis_r",
             vmin=vmin,
             vmax=vmax,
             rasterized=True,
         )
+        if heldout_grid is not None:
+            render_p, render_f, render_errors = test_p, test_f, test_errors
+            test_shading = "flat"
+            if heldout_centers is not None:
+                test_axes = []
+                for edges, centers, dev_centers in (
+                    (test_p, centers_p, pp_plot[0]),
+                    (test_f, centers_f, ff_plot[:, 0]),
+                ):
+                    dev_spacing = np.mean(np.diff(dev_centers))
+                    num_points = int(np.ceil(np.ptp(edges) / dev_spacing)) + 1
+                    sample_points = np.linspace(edges[0], edges[-1], num_points)
+                    test_axes.append(np.union1d(sample_points, centers))
+                render_p, render_f = test_axes
+                interp_p = np.array([np.interp(render_p, centers_p, row) for row in test_errors])
+                render_errors = np.column_stack([np.interp(render_f, centers_f, col) for col in interp_p.T])
+                test_shading = "gouraud"
+            ax.pcolormesh(
+                render_p, render_f, render_errors, shading=test_shading,
+                cmap=im.cmap, norm=im.norm, rasterized=True,
+            )
 
         cbar_label = "Normalized Squared Error"
         fig.colorbar(im, label=cbar_label)
@@ -1279,6 +1344,11 @@ class Plotting():
             xs = np.array([pmin, pmax, pmax, pmin, pmin], float) * p.mean_pressure
             ys = np.array([fmin, fmin, fmax, fmax, fmin], float) * p.mean_frequency
             ax.plot(xs, ys, "k-", lw=1, alpha=0.6)
+        if heldout_grid is not None:
+            ax.add_patch(Rectangle(
+                (test_p[0], test_f[0]), test_p[-1] - test_p[0], test_f[-1] - test_f[0],
+                fill=False, edgecolor="black", linestyle="--", linewidth=1.5, zorder=4,
+            ))
 
         # faint background PF lattice
         ax.scatter(p_all_plot, f_all_plot, s=10, alpha=0.15)
@@ -1308,14 +1378,21 @@ class Plotting():
         y0, y1 = float(np.nanmin(f_all_plot)), float(np.nanmax(f_all_plot))
         dx = max(x1 - x0, 1e-12)
         dy = max(y1 - y0, 1e-12)
-        ax.set_xlim(x0 - pad * dx, x1 + pad * dx)
-        ax.set_ylim(y0 - pad * dy, y1 + pad * dy)
+        xlim = (x0 - pad * dx, x1 + pad * dx)
+        ylim = (y0 - pad * dy, y1 + pad * dy)
+        if heldout_grid is not None:
+            xlim = (min(xlim[0], test_p[0]), max(xlim[1], test_p[-1]))
+            ylim = (min(ylim[0], test_f[0]), max(ylim[1], test_f[-1]))
+        ax.set_xlim(*xlim)
+        ax.set_ylim(*ylim)
 
         fig.tight_layout()
         if self.png_figures:
-            fig.savefig(os.path.join(self.PATH_TO_DATA, "performance.png"))
+            fig.savefig(os.path.join(self.PATH_TO_DATA, f"{save_name}.png"))
         if self.svg_figures:
-            fig.savefig(os.path.join(self.PATH_TO_DATA, "performance.svg"))
-        elif show:
+            fig.savefig(os.path.join(self.PATH_TO_DATA, f"{save_name}.svg"))
+        if show:
             plt.show()
         plt.close(fig)
+        if heldout_grid is not None:
+            return fig, ax
