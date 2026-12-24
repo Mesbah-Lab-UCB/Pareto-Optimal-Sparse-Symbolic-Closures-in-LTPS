@@ -1,4 +1,5 @@
-import os, sys, warnings, datetime, torch, json
+import argparse
+import os, warnings, datetime, torch, json
 import hashlib, json as _json
 import numpy as np
 import pandas as pd
@@ -27,10 +28,21 @@ o = Consts.OtherConstants()
 tkwargs = {"dtype": o.dtype, "device": o.device}
 lib = Lib.Library(**tkwargs)
 
-if len(sys.argv) < 2:
-    raise SystemExit("Usage: run_MOBO_static.py <case> [num_new_trials] [optional_snapshot_path]")
-case = sys.argv[1]
-num_new_trials = int(sys.argv[2])
+parser = argparse.ArgumentParser()
+parser.add_argument("case")
+parser.add_argument("num_new_trials", type=int)
+parser.add_argument("snapshot_path", nargs="?")
+parser.add_argument("--holdout", choices=("A", "B", "C"))
+parser.add_argument("--verify-split", action="store_true")
+args = parser.parse_args()
+if args.verify_split and not args.holdout:
+    parser.error("--verify-split requires --holdout")
+if args.holdout and args.snapshot_path:
+    parser.error("Holdout runs must start from a fresh search")
+if args.num_new_trials < 1 and not args.verify_split:
+    parser.error("num_new_trials must be positive")
+case = args.case
+num_new_trials = args.num_new_trials
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(script_dir, ".."))
@@ -51,10 +63,12 @@ thresholds = torch.tensor(ref, dtype=torch.double)
 
 run_tag = datetime.datetime.now().strftime("%H%M%S_%d%m%Y")
 mobo_dir = os.path.join(sub_case_dir, f"{case}_static_{run_tag}")
-os.makedirs(mobo_dir, exist_ok=True)
 
 # Load data
-data = np.load(os.path.join(PATH_TO_DATA, "mean_bulk_ccp_dataset.npz"))["profiles"]
+split = Lib.load_revision_profiles(PATH_TO_DATA, args.holdout) if args.holdout else None
+data = split["data"] if split is not None else np.load(
+    os.path.join(PATH_TO_DATA, "mean_bulk_ccp_dataset.npz")
+)["profiles"]
 
 # Create phyics-informed library Theta^(g)
 flux_info, inputs_by_name, flux, roles = lib.make_flux_model(data, verbose=False)
@@ -88,6 +102,22 @@ def _sst_floor_from_flux(flux_t, mask, q=0.05, eps=1e-12):
         return eps
     return float(max(np.quantile(sst, q), eps))
 SST_FLOOR = _sst_floor_from_flux(flux, np.ones(M_total, dtype=bool), q=0.05, eps=1e-12)
+
+if args.verify_split:
+    print(json.dumps({
+        "block": args.holdout,
+        "development_profiles": M_total,
+        "test_profiles": len(split["test_ids"]),
+        "test_ids": split["test_ids"].tolist(),
+        "test_pressure_mTorr": np.unique(split["pressure"][split["test_ids"]]).tolist(),
+        "test_frequency_MHz": np.unique(split["frequency"][split["test_ids"]]).tolist(),
+        "screened_library_terms_including_constant": len(symbols_list),
+        "sst_floor": SST_FLOOR,
+    }, indent=2))
+    raise SystemExit(0)
+
+os.makedirs(mobo_dir, exist_ok=split is None)
+
 
 EXPERIMENT_SEED = 1
 rng0 = np.random.default_rng(EXPERIMENT_SEED)
@@ -250,7 +280,6 @@ def evaluate(params) -> dict:
     out_dir = os.path.join(mobo_dir, tag)
     os.makedirs(out_dir, exist_ok=True)
 
-    plotting_trial = Pl.Plotting(out_dir, png_figures=False, svg_figures=False)
 
     fold_means = []
     fold_raw_nonzero = []
@@ -288,28 +317,30 @@ def evaluate(params) -> dict:
         cv5_sem = 0.5
         comp_sem = 0.2
 
-    KNN = KNN_Generalizability()
-    Perf, _, (pp, ff) = KNN.performance_map_continuous(
-        p_all=P_all,
-        f_all=F_all,
-        performance_all=perf_field_cv,
-        in_mask=np.ones(M_total, dtype=bool),
-    )
+    if split is None:
+        plotting_trial = Pl.Plotting(out_dir, png_figures=False, svg_figures=False)
+        KNN = KNN_Generalizability()
+        Perf, _, (pp, ff) = KNN.performance_map_continuous(
+            p_all=P_all,
+            f_all=F_all,
+            performance_all=perf_field_cv,
+            in_mask=np.ones(M_total, dtype=bool),
+        )
 
-    mask0 = np.zeros(M_total, dtype=bool)
-    plotting_trial.knn(
-        pp=pp,
-        ff=ff,
-        Perf=Perf,
-        pf_ranges={"window": (p_min, p_max, f_min, f_max)},
-        p_all=P_all,
-        f_all=F_all,
-        train_mask=mask0,
-        val_mask=mask0,
-        test_mask=mask0,
-        vmin=0.0,
-        vmax=1.0,
-    )
+        mask0 = np.zeros(M_total, dtype=bool)
+        plotting_trial.knn(
+            pp=pp,
+            ff=ff,
+            Perf=Perf,
+            pf_ranges={"window": (p_min, p_max, f_min, f_max)},
+            p_all=P_all,
+            f_all=F_all,
+            train_mask=mask0,
+            val_mask=mask0,
+            test_mask=mask0,
+            vmin=0.0,
+            vmax=1.0,
+        )
 
     metrics = {
         "tag": str(tag),
@@ -325,6 +356,18 @@ def evaluate(params) -> dict:
         "fold_raw_nonzero": [int(x) for x in fold_raw_nonzero],
         "degenerate_full_fit": bool(degenerate),
     }
+    if split is not None:
+        metrics.update(
+            holdout_block=args.holdout,
+            development_ids=split["development_ids"].tolist(),
+            scales=split["scales"],
+            sst_floor=SST_FLOOR,
+            train_idx=all_idx.tolist(),
+            cv_val_idx=[fold.tolist() for fold in folds],
+            keep_cols=fit_full["keep_cols"].tolist(),
+            coef_q_orig=fit_full["coef_q_orig"].tolist(),
+            feature_symbols=[str(symbols_list[i]) for i in fit_full["keep_cols"]],
+        )
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2)
 

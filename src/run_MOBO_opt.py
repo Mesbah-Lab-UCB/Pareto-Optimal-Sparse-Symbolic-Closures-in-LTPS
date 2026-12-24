@@ -1,4 +1,5 @@
-import os, sys, warnings, datetime, torch, json
+import argparse
+import os, warnings, datetime, torch, json
 import hashlib, json as _json
 import numpy as np
 import pandas as pd
@@ -27,10 +28,21 @@ o = Consts.OtherConstants()
 tkwargs = {"dtype": o.dtype, "device": o.device}
 lib = Lib.Library(**tkwargs)
 
-if len(sys.argv) < 2:
-    raise SystemExit("Usage: run_MOBO.py <case> [num_new_trials] [optional_snapshot_path]")
-case = sys.argv[1]
-num_new_trials = int(sys.argv[2])
+parser = argparse.ArgumentParser()
+parser.add_argument("case")
+parser.add_argument("num_new_trials", type=int)
+parser.add_argument("snapshot_path", nargs="?")
+parser.add_argument("--holdout", choices=("A", "B", "C"))
+parser.add_argument("--verify-split", action="store_true")
+args = parser.parse_args()
+if args.verify_split and not args.holdout:
+    parser.error("--verify-split requires --holdout")
+if args.holdout and args.snapshot_path:
+    parser.error("Holdout runs must start from a fresh search")
+if args.num_new_trials < 1 and not args.verify_split:
+    parser.error("num_new_trials must be positive")
+case = args.case
+num_new_trials = args.num_new_trials
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(script_dir, ".."))
@@ -52,11 +64,13 @@ thresholds = torch.tensor(ref, dtype=torch.double)
 
 run_tag = datetime.datetime.now().strftime("%H%M%S_%d%m%Y")
 mobo_dir = os.path.join(sub_case_dir, f"{case}_{run_tag}")
-os.makedirs(mobo_dir, exist_ok=True)
 
 
 # Load data
-data = np.load(os.path.join(PATH_TO_DATA, "mean_bulk_ccp_dataset.npz"))["profiles"]
+split = Lib.load_revision_profiles(PATH_TO_DATA, args.holdout) if args.holdout else None
+data = split["data"] if split is not None else np.load(
+    os.path.join(PATH_TO_DATA, "mean_bulk_ccp_dataset.npz")
+)["profiles"]
 
 # Create phyics-informed library Theta^(g)
 flux_info, inputs_by_name, flux, roles = lib.make_flux_model(data, verbose=False)
@@ -84,6 +98,35 @@ M_total, N, _ = Theta.shape
 min_train = 5
 min_val = 1
 
+def window_mask(p_lo, p_hi, f_lo, f_hi):
+    return (P_all >= p_lo) & (P_all <= p_hi) & (F_all >= f_lo) & (F_all <= f_hi)
+
+def disjoint_window_limits(split):
+    test_ids = split["test_ids"]
+    p_scale, f_scale = split["scales"]["P0"], split["scales"]["F0"]
+    pressure = split["pressure"][test_ids] / p_scale
+    frequency = split["frequency"][test_ids] / f_scale
+    test_bounds = (pressure.min(), pressure.max(), frequency.min(), frequency.max())
+    p_lo_test, p_hi_test, f_lo_test, f_hi_test = test_bounds
+    p_gap, f_gap = 1e-5 / p_scale, 1e-5 / f_scale
+    candidates = {
+        "lower_pressure": (p_min, p_lo_test - p_gap, f_min, f_max),
+        "higher_pressure": (p_hi_test + p_gap, p_max, f_min, f_max),
+        "lower_frequency": (p_min, p_max, f_min, f_lo_test - f_gap),
+        "higher_frequency": (p_min, p_max, f_hi_test + f_gap, f_max),
+    }
+    limits = {
+        side: bounds for side, bounds in candidates.items()
+        if bounds[1] - bounds[0] >= 2 * p_half_min
+        and bounds[3] - bounds[2] >= 2 * f_half_min
+        and np.count_nonzero(window_mask(*bounds)) >= min_train + min_val
+    }
+    if not limits:
+        raise ValueError(f"Block {args.holdout} leaves no feasible adaptive windows.")
+    return test_bounds, limits
+
+test_bounds, window_limits = disjoint_window_limits(split) if split is not None else (None, {})
+
 def _sst_floor_from_flux(flux_t, mask, q=0.05, eps=1e-12):
     y = flux_t.detach().cpu().numpy().astype(np.float64)
     mask = np.asarray(mask, bool)
@@ -97,6 +140,23 @@ def _sst_floor_from_flux(flux_t, mask, q=0.05, eps=1e-12):
         return eps
     return float(max(np.quantile(sst, q), eps))
 SST_FLOOR = _sst_floor_from_flux(flux, np.ones(M_total, dtype=bool), q=0.05, eps=1e-12)
+
+if args.verify_split:
+    print(json.dumps({
+        "block": args.holdout,
+        "development_profiles": M_total,
+        "test_profiles": len(split["test_ids"]),
+        "test_ids": split["test_ids"].tolist(),
+        "test_pressure_mTorr": np.unique(split["pressure"][split["test_ids"]]).tolist(),
+        "test_frequency_MHz": np.unique(split["frequency"][split["test_ids"]]).tolist(),
+        "screened_library_terms_including_constant": len(symbols_list),
+        "sst_floor": SST_FLOOR,
+        **({"disjoint_window_sides": list(window_limits)} if window_limits else {}),
+    }, indent=2))
+    raise SystemExit(0)
+
+os.makedirs(mobo_dir, exist_ok=split is None)
+
 
 EXPERIMENT_SEED = 1
 rng0 = np.random.default_rng(EXPERIMENT_SEED)
@@ -116,19 +176,16 @@ def scale_err_array(x, invalid_value=1.0):
     out[mask] = x[mask] / (1.0 + x[mask])
     return out
 
-def select_samples_by_window(p_lo, p_hi, f_lo, f_hi):
+def select_samples_by_window(p_lo, p_hi, f_lo, f_hi, limits=None):
     min_window = max(min_train + min_val, 6)
+    p_lower, p_upper, f_lower, f_upper = (p_min, p_max, f_min, f_max) if limits is None else limits
 
-    p_lo_eff = max(p_lo, p_min)
-    p_hi_eff = min(p_hi, p_max)
-    f_lo_eff = max(f_lo, f_min)
-    f_hi_eff = min(f_hi, f_max)
+    p_lo_eff = max(p_lo, p_lower)
+    p_hi_eff = min(p_hi, p_upper)
+    f_lo_eff = max(f_lo, f_lower)
+    f_hi_eff = min(f_hi, f_upper)
 
-    in_window = (
-        (P_all >= p_lo_eff) & (P_all <= p_hi_eff)
-        & (F_all >= f_lo_eff) & (F_all <= f_hi_eff)
-    )
-    cand_idx = np.where(in_window)[0]
+    cand_idx = np.flatnonzero(window_mask(p_lo_eff, p_hi_eff, f_lo_eff, f_hi_eff))
 
     if cand_idx.size < min_window:
         p_c = 0.5 * (p_lo_eff + p_hi_eff)
@@ -143,18 +200,14 @@ def select_samples_by_window(p_lo, p_hi, f_lo, f_hi):
             if cand_idx.size >= min_window:
                 break
 
-            p_lo2 = max(p_min, p_lo2 - p_half_min)
-            p_hi2 = min(p_max, p_hi2 + p_half_min)
-            f_lo2 = max(f_min, f_lo2 - f_half_min)
-            f_hi2 = min(f_max, f_hi2 + f_half_min)
+            p_lo2 = max(p_lower, p_lo2 - p_half_min)
+            p_hi2 = min(p_upper, p_hi2 + p_half_min)
+            f_lo2 = max(f_lower, f_lo2 - f_half_min)
+            f_hi2 = min(f_upper, f_hi2 + f_half_min)
 
-            in_window = (
-                (P_all >= p_lo2) & (P_all <= p_hi2)
-                & (F_all >= f_lo2) & (F_all <= f_hi2)
-            )
-            cand_idx = np.where(in_window)[0]
+            cand_idx = np.flatnonzero(window_mask(p_lo2, p_hi2, f_lo2, f_hi2))
 
-            if (p_lo2 == p_min) and (p_hi2 == p_max) and (f_lo2 == f_min) and (f_hi2 == f_max):
+            if (p_lo2, p_hi2, f_lo2, f_hi2) == (p_lower, p_upper, f_lower, f_upper):
                 break
 
         p_lo_eff = p_lo2
@@ -162,7 +215,7 @@ def select_samples_by_window(p_lo, p_hi, f_lo, f_hi):
         f_lo_eff = f_lo2
         f_hi_eff = f_hi2
 
-        if cand_idx.size < min_window:
+        if cand_idx.size < min_window and limits is None:
             dp = (P_all - p_c) / (p_max - p_min + 1e-12)
             df = (F_all - f_c) / (f_max - f_min + 1e-12)
             dist2 = dp * dp + df * df
@@ -176,6 +229,18 @@ def select_samples_by_window(p_lo, p_hi, f_lo, f_hi):
             )
 
     return np.unique(cand_idx.astype(int)), p_lo_eff, p_hi_eff, f_lo_eff, f_hi_eff
+
+def window_axis(lower, upper, min_half, max_half, position, span):
+    min_width = 2 * min_half
+    max_width = min(2 * max_half, upper - lower)
+    width = min_width + span * (max_width - min_width)
+    start = lower + position * max(0.0, upper - lower - width)
+    return start, min(upper, start + width)
+
+def disjoint_window_bounds(params, limits):
+    p_lo, p_hi = window_axis(*limits[:2], p_half_min, p_half_max, params["p_position"], params["p_span"])
+    f_lo, f_hi = window_axis(*limits[2:], f_half_min, f_half_max, params["f_position"], params["f_span"])
+    return p_lo, p_hi, f_lo, f_hi
 
 def _to_numpy_int(x):
     if torch.is_tensor(x):
@@ -216,19 +281,27 @@ def evaluate(params) -> dict:
     lmb1 = float(params["lmb1"])
     lmb2 = float(params["lmb2"])
 
-    p_c = float(params["p_c"])
-    p_hw = float(params["p_hw"])
-    f_c = float(params["f_c"])
-    f_hw = float(params["f_hw"])
-
-    p_lo = p_c - p_hw
-    p_hi = p_c + p_hw
-    f_lo = f_c - f_hw
-    f_hi = f_c + f_hw
+    limits = None
+    if window_limits:
+        limits = window_limits[params["window_side"]]
+        p_lo, p_hi, f_lo, f_hi = disjoint_window_bounds(params, limits)
+        p_c, p_hw = (p_lo + p_hi) / 2, (p_hi - p_lo) / 2
+        f_c, f_hw = (f_lo + f_hi) / 2, (f_hi - f_lo) / 2
+    else:
+        p_c = float(params["p_c"])
+        p_hw = float(params["p_hw"])
+        f_c = float(params["f_c"])
+        f_hw = float(params["f_hw"])
+        p_lo, p_hi = p_c - p_hw, p_c + p_hw
+        f_lo, f_hi = f_c - f_hw, f_c + f_hw
 
     window_m, p_lo_eff, p_hi_eff, f_lo_eff, f_hi_eff = select_samples_by_window(
-        p_lo, p_hi, f_lo, f_hi
+        p_lo, p_hi, f_lo, f_hi, limits
     )
+    if test_bounds is not None:
+        p_lo_test, p_hi_test, f_lo_test, f_hi_test = test_bounds
+        if not (p_hi_eff < p_lo_test or p_lo_eff > p_hi_test or f_hi_eff < f_lo_test or f_lo_eff > f_hi_test):
+            raise RuntimeError(f"Fitting window intersects held-out Block {args.holdout}.")
 
     seed, split_hash8 = _window_seed(p_lo_eff, p_hi_eff, f_lo_eff, f_hi_eff)
     rng = np.random.default_rng(seed)
@@ -251,13 +324,9 @@ def evaluate(params) -> dict:
 
     out_dir = os.path.join(mobo_dir, tag)
     os.makedirs(out_dir, exist_ok=True)
-    plotting_trial = Pl.Plotting(out_dir, png_figures=False, svg_figures=False)
 
     # window membership on the full dataset, defines generalizability set as outside-window
-    in_window_mask = (
-        (P_all >= p_lo_eff) & (P_all <= p_hi_eff)
-        & (F_all >= f_lo_eff) & (F_all <= f_hi_eff)
-    )
+    in_window_mask = window_mask(p_lo_eff, p_hi_eff, f_lo_eff, f_hi_eff)
     gen_mask = ~in_window_mask
     gen_m = np.where(gen_mask)[0].astype(int)
 
@@ -394,14 +463,6 @@ def evaluate(params) -> dict:
     nz_sem = 1e-3
 
 
-    ############ PERFORMANCE MAP ############
-    Perf, _, (pp, ff) = KNN.performance_map_continuous(
-        p_all=P_all,
-        f_all=F_all,
-        performance_all=perf_field,
-        in_mask=train_mask,
-    )
-    
     degenerate = (raw_nonzero <= 0)
 
     if degenerate:
@@ -455,24 +516,41 @@ def evaluate(params) -> dict:
         "f_lo_eff": float(f_lo_eff),
         "f_hi_eff": float(f_hi_eff),
     }
+    if split is not None:
+        metrics.update(
+            holdout_block=args.holdout,
+            development_ids=split["development_ids"].tolist(),
+            scales=split["scales"],
+            sst_floor=SST_FLOOR,
+            coef_q_orig=coef_q_orig.tolist(),
+            feature_symbols=[str(symbols_list[i]) for i in keep_cols],
+        )
+    if limits is not None:
+        metrics["window_side"] = params["window_side"]
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2)
 
-    # plotting_trial.parity_CI( flux_pred["y_true_all"], flux_pred["y_pred_masked_all"] )
-
-    plotting_trial.knn(
-        pp=pp,
-        ff=ff,
-        Perf=Perf,
-        pf_ranges=pf_ranges,
-        p_all=P_all,
-        f_all=F_all,
-        train_mask=train_mask,
-        val_mask=val_mask,
-        test_mask=gen_mask,
-        vmin=0.0,
-        vmax=1.0,
-    )
+    if split is None:
+        Perf, _, (pp, ff) = KNN.performance_map_continuous(
+            p_all=P_all,
+            f_all=F_all,
+            performance_all=perf_field,
+            in_mask=train_mask,
+        )
+        plotting_trial = Pl.Plotting(out_dir, png_figures=False, svg_figures=False)
+        plotting_trial.knn(
+            pp=pp,
+            ff=ff,
+            Perf=Perf,
+            pf_ranges=pf_ranges,
+            p_all=P_all,
+            f_all=F_all,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            test_mask=gen_mask,
+            vmin=0.0,
+            vmax=1.0,
+        )
 
     return {
         "generalizability_error": (generalizability_error, gen_sem),
@@ -535,6 +613,28 @@ parameters = [
     },
 ]
 
+parameter_constraints = [
+    f"p_c - p_hw >= {p_min}",
+    f"p_c + p_hw <= {p_max}",
+    f"f_c - f_hw >= {f_min}",
+    f"f_c + f_hw <= {f_max}",
+]
+if window_limits:
+    parameters[2:] = [
+        {
+            "name": "window_side",
+            "type": "choice",
+            "values": list(window_limits),
+            "is_ordered": False,
+            "sort_values": False,
+        },
+        *[
+            {"name": name, "type": "range", "bounds": [0.0, 1.0], "value_type": "float"}
+            for name in ("p_position", "p_span", "f_position", "f_span")
+        ],
+    ]
+    parameter_constraints = []
+
 objectives = {
     "generalizability_error": ObjectiveProperties(minimize=True, threshold=obj1gen_th),
     "complexity_norm": ObjectiveProperties(minimize=True, threshold=obj2comp_th),
@@ -548,12 +648,7 @@ ax_client.create_experiment(
     parameters=parameters,
     objectives=objectives,
     tracking_metric_names=["nonzero_count"],
-    parameter_constraints=[
-        f"p_c - p_hw >= {p_min}",
-        f"p_c + p_hw <= {p_max}",
-        f"f_c - f_hw >= {f_min}",
-        f"f_c + f_hw <= {f_max}",
-    ],
+    parameter_constraints=parameter_constraints,
     overwrite_existing_experiment=True,
     is_test=False,
 )
